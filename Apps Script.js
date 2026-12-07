@@ -1,9 +1,10 @@
-const PROP_KEY = 'DOC_COLOR_SYNC_SETTINGS';
+const PROP_KEY = 'DOC_COLOR_SYNC_SETTINGS_V2';
 
 const DEFAULTS = {
-  docId: '',
+  docUrl: '',              // 谷歌文档链接或 ID
   docColumn: 2,            // 文档表格中英文所在的列（从左数第几列）
-  sheetName: '',           // 空 = 当前工作表
+  sheetUrl: '',            // 谷歌表格链接或 ID
+  sheetName: '',           // 空 = 按链接里的 gid，没有 gid 则用第一个标签
   column: 'E',             // 表格中英文所在列
   startRow: 2,
   mode: 'background',      // background = 高亮色；text = 文字颜色
@@ -13,59 +14,58 @@ const DEFAULTS = {
   markItalic: true,        // 高亮文字改斜体
   markUnderline: false,    // 高亮文字加下划线
   markTextColor: false,    // 高亮文字改成对应颜色
-  clearOldMarks: false,    // 同步前清除已匹配单元格里的斜体/下划线
+  clearOldMarks: false,    // 清除已匹配单元格里的斜体/下划线
   maxSkip: 5000
 };
 
-/***** 菜单与侧边栏 *****/
-function onOpen() {
-  SpreadsheetApp.getUi()
-    .createMenu('文档颜色同步')
-    .addItem('打开设置面板', 'showSidebar')
-    .addItem('按上次设置直接同步', 'runWithSavedSettings')
-    .addToUi();
-}
-
-function showSidebar() {
-  const html = HtmlService.createHtmlOutputFromFile('Sidebar')
+/***** 网页入口 *****/
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
     .setTitle('文档颜色同步')
-    .setWidth(320);
-  SpreadsheetApp.getUi().showSidebar(html);
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
-/***** 设置读写（供侧边栏调用）*****/
+/***** 设置读写（保存在你自己的账号下）*****/
 function getSettings() {
-  const raw = PropertiesService.getDocumentProperties().getProperty(PROP_KEY);
+  const raw = PropertiesService.getUserProperties().getProperty(PROP_KEY);
   const saved = raw ? JSON.parse(raw) : {};
   return Object.assign({}, DEFAULTS, saved);
 }
 
 function saveSettings(s) {
-  PropertiesService.getDocumentProperties().setProperty(PROP_KEY, JSON.stringify(s));
+  const clean = normalizeSettings_(s);
+  PropertiesService.getUserProperties().setProperty(PROP_KEY, JSON.stringify(clean));
 }
 
 function getInitData() {
-  return {
-    settings: getSettings(),
-    sheets: SpreadsheetApp.getActive().getSheets().map(sh => sh.getName())
-  };
+  const settings = getSettings();
+  let sheets = [];
+  if (settings.sheetUrl) {
+    try { sheets = getSheetNames(settings.sheetUrl); } catch (e) {}
+  }
+  return { settings: settings, sheets: sheets };
 }
 
-/***** 入口 *****/
-function runWithSavedSettings() {
-  const msg = syncColors(getSettings());
-  SpreadsheetApp.getUi().alert(msg);
+// 读取表格里所有标签名
+function getSheetNames(sheetUrl) {
+  const ss = openSpreadsheet_(sheetUrl);
+  return ss.getSheets().map(sh => sh.getName());
 }
 
+/***** 页面按钮调用 *****/
 function saveAndSync(s) {
-  saveSettings(s);
-  return syncColors(s);
+  const clean = normalizeSettings_(s);
+  saveSettings(clean);
+  return syncColors(clean);
 }
 
-// 侧边栏“检测颜色”按钮：列出文档英文列里出现的颜色及字数
+// 列出文档英文列里出现的颜色及字数
 function detectColors(docInput, docColumn, mode) {
-  const docId = extractDocId_(docInput);
-  const doc = DocumentApp.openById(docId);
+  if (!isValidIdOrUrl_(docInput) || !isValidPositiveInteger_(docColumn, 1000) ||
+      (mode !== 'background' && mode !== 'text')) {
+    throw new Error('文档链接、英文列或颜色类型无效。');
+  }
+  const doc = DocumentApp.openById(extractId_(docInput));
   const { colors } = extractDocChars_(doc.getBody(), mode, [], Number(docColumn) || 2);
   const count = {};
   colors.forEach(c => { if (c) count[c] = (count[c] || 0) + 1; });
@@ -76,11 +76,17 @@ function detectColors(docInput, docColumn, mode) {
 
 /***** 核心同步 *****/
 function syncColors(cfg) {
-  if (!cfg.docId) return '请先填写文档链接或 ID。';
+  cfg = normalizeSettings_(cfg);
+  if (!cfg.docUrl) return '请先填写文档链接或 ID。';
+  if (!cfg.sheetUrl) return '请先填写表格链接或 ID。';
 
-  const docId = extractDocId_(cfg.docId);
-  const ss = SpreadsheetApp.getActive();
-  const sheet = cfg.sheetName ? ss.getSheetByName(cfg.sheetName) : ss.getActiveSheet();
+  let ss;
+  try {
+    ss = openSpreadsheet_(cfg.sheetUrl);
+  } catch (e) {
+    return '无法打开表格：' + e.message;
+  }
+  const sheet = resolveSheet_(ss, cfg);
   if (!sheet) return '找不到工作表：' + cfg.sheetName;
 
   const colLetter = String(cfg.column || 'E').trim().toUpperCase();
@@ -94,7 +100,7 @@ function syncColors(cfg) {
 
   let doc;
   try {
-    doc = DocumentApp.openById(docId);
+    doc = DocumentApp.openById(extractId_(cfg.docUrl));
   } catch (e) {
     return '无法打开文档：' + e.message;
   }
@@ -146,7 +152,7 @@ function syncColors(cfg) {
       else if (cfg.clearUnmatched) { bgs[i][0] = '#ffffff'; }
     }
 
-    // 2) 精确标记高亮的那几个词（斜体/下划线/文字色）
+    // 2) 精确标记高亮的那几个词
     if (doRich && !formulas[i][0]) {
       const marks = [];
       let k = 0;
@@ -168,7 +174,7 @@ function syncColors(cfg) {
 
   if (cfg.cellBg) range.setBackgrounds(bgs);
 
-  // 只把有改动的连续区块写回，避免影响其他单元格
+  // 只把有改动的连续区块写回
   let i = 0;
   while (i < numRows) {
     if (!changed[i]) { i++; continue; }
@@ -190,7 +196,6 @@ function syncColors(cfg) {
 }
 
 /***** 富文本标记 *****/
-// 在保留原有格式（如加粗）的基础上，给 marks 指定的范围叠加斜体/下划线/文字色
 function applyMarks_(rv, marks, cfg) {
   let base = rv;
 
@@ -222,12 +227,74 @@ function applyMarks_(rv, marks, cfg) {
   return builder.build();
 }
 
-/***** 工具函数 *****/
-function extractDocId_(s) {
+/***** 表格与文档定位 *****/
+function extractId_(s) {
   const m = String(s).match(/\/d\/([a-zA-Z0-9_-]+)/);
   return m ? m[1] : String(s).trim();
 }
 
+// 只接受页面实际使用的设置字段，并在服务端重新校验所有参数。
+function normalizeSettings_(input) {
+  const s = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const out = Object.assign({}, DEFAULTS);
+  ['docUrl', 'sheetUrl', 'sheetName', 'column', 'ignoreColors'].forEach(key => {
+    if (s[key] !== undefined && s[key] !== null) out[key] = String(s[key]).trim();
+  });
+  if (out.docUrl.length > 2048 || out.sheetUrl.length > 2048 || out.sheetName.length > 100 ||
+      out.column.length > 3 || out.ignoreColors.length > 512) {
+    throw new Error('输入内容过长。');
+  }
+  if (s.docColumn !== undefined) out.docColumn = Number(s.docColumn);
+  if (!isValidPositiveInteger_(out.docColumn, 1000)) throw new Error('文档英文列必须是 1 到 1000 的整数。');
+  if (s.startRow !== undefined) out.startRow = Number(s.startRow);
+  if (!isValidPositiveInteger_(out.startRow, 10000000)) throw new Error('起始行必须是有效的正整数。');
+  if (s.maxSkip !== undefined) out.maxSkip = Number(s.maxSkip);
+  if (!isValidPositiveInteger_(out.maxSkip, 1000000)) throw new Error('匹配范围无效。');
+  if (!/^[A-Z]{1,3}$/.test(out.column)) throw new Error('列格式不正确，请填写字母，例如 E。');
+  if (out.mode !== 'background' && out.mode !== 'text') throw new Error('颜色类型无效。');
+  if (out.docUrl && !isValidIdOrUrl_(out.docUrl)) throw new Error('文档链接或 ID 格式无效。');
+  if (out.sheetUrl && !isValidIdOrUrl_(out.sheetUrl)) throw new Error('表格链接或 ID 格式无效。');
+  const colors = out.ignoreColors.split(',').map(c => c.trim().toLowerCase()).filter(Boolean);
+  if (colors.some(c => !/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/.test(c))) {
+    throw new Error('忽略颜色必须使用 #RGB 或 #RRGGBB 格式。');
+  }
+  out.ignoreColors = colors.join(',');
+  ['cellBg', 'clearUnmatched', 'markItalic', 'markUnderline', 'markTextColor', 'clearOldMarks']
+    .forEach(key => { out[key] = s[key] === undefined ? DEFAULTS[key] : s[key] === true; });
+  return out;
+}
+
+function isValidPositiveInteger_(value, max) {
+  return Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= max;
+}
+
+function isValidIdOrUrl_(value) {
+  const s = String(value || '').trim();
+  if (/^[a-zA-Z0-9_-]{1,200}$/.test(s)) return true;
+  return /^https:\/\/docs\.google\.com\/(?:document|spreadsheets)\/(?:u\/\d+\/)?d\/[a-zA-Z0-9_-]{1,200}(?:[/?#]|$)/.test(s);
+}
+
+function extractGid_(s) {
+  const m = String(s).match(/[#&?]gid=(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+function openSpreadsheet_(urlOrId) {
+  return SpreadsheetApp.openById(extractId_(urlOrId));
+}
+
+// 优先用选择的标签；没选则用链接里的 gid；都没有就用第一个标签
+function resolveSheet_(ss, cfg) {
+  if (cfg.sheetName) return ss.getSheetByName(cfg.sheetName);
+  const gid = extractGid_(cfg.sheetUrl);
+  if (gid !== null) {
+    const hit = ss.getSheets().filter(sh => sh.getSheetId() === gid)[0];
+    if (hit) return hit;
+  }
+  return ss.getSheets()[0];
+}
+
+/***** 文档读取 *****/
 // 只读取文档中所有表格里指定列（英文列）的文字，按行顺序拼接
 function extractDocChars_(body, mode, ignore, docColumn) {
   const textEls = [];
@@ -277,6 +344,7 @@ function collectTexts_(el, out) {
   }
 }
 
+/***** 文本规范化与匹配 *****/
 function normChar_(ch) {
   if (ch === '\u2019' || ch === '\u2018') return "'";
   if (ch === '\u201C' || ch === '\u201D') return '"';
